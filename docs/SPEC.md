@@ -66,3 +66,34 @@ $$\max |F_{\text{single}} - F_{\text{batched}}| < 10^{-9}$$
 | `E_OOD_THERMODYNAMIC_VIOLATION` | `sensor_out_mux` | 探头读数违反热力学或含水率物理边界 |
 | `E_STALE_CONTRACT_VERSION` | `wood_feat_vault` | 乐观锁提交的 `expected_version` 落后于库内最新版本 |
 | `E_EXPORT_READONLY_FALLBACK` | `timber_feat_log` | 目标导出目录不可写，已记录回退诊断结果 |
+| `E_STALE_CONFIG_GENERATION` | `schedule_issuance` | 结果绑定的 `config_hash`/schema 已被并发升版或回滚作废，禁止签发与写正式日志，转入隔离区 |
+| `E_SCHEDULE_GENERATION_MISMATCH` | `schedule_issuance` | 结果绑定的 `schema_version` 与当前契约不一致 |
+| `E_SCHEDULE_BATCH_NOT_FOUND` | `schedule_issuance` | 交接报告/重试引用的 `batch_id` 在签发台账中不存在（HTTP 404） |
+| `E_SCHEDULE_BATCH_REQUEST_MISSING` | `schedule_issuance` | 批次未保存原始请求，无法按窑部分重试 |
+| `E_SCHEDULE_CREDENTIAL_INVALID` | `schedule_issuance` | 凭证 token 签名/作用域校验失败或被篡改（HTTP 400） |
+| `E_IDEMPOTENCY_KEY_CONFLICT` | `schedule_issuance` | 幂等键与不同批次绑定冲突 |
+| `E_PARITY_INVARIANT_FAILED` | `qa_toolkit` / `kiln_frame_pack` | 混批（含树种打乱、空槽）逐窑结果与单跑误差 ≥ `1e-9` |
+| `E_BENCH_TARGET_UNMET` | `qa_toolkit` | 千窑混批组帧峰值内存降幅未达 30% 或奇偶校验越界 |
+| `E_FAULT_REPLAY_FAILED` | `qa_toolkit` | 超时重试幂等/升版回滚栅栏/交接回放检查存在失败项 |
+
+## 5. 排程凭证签发、代际栅栏与重试幂等 (`schedule_issuance`)
+
+### 5.1 代际绑定与签发栅栏
+- 每个逐窑特征结果在计算完成时绑定三元组 `G = (contract_version, config_hash, schema_version)`，其中 `contract_version` 为 `kiln_contract_versions.version` 的单调修订序（bootstrap=1，每次 upgrade/rollback +1），`config_hash` 为规范 JSON 的 SHA-256。
+- 签发（sign）前必须重新读取库内当前契约 `G_active`：
+  - `config_hash == G_active.config_hash` 且 `schema_version == G_active.schema_version`：结果可签发；若仅单调修订序不同而内容哈希相同（回滚恢复了同一稳定参数集），允许签发但在凭证 `claims` 与决策 `detail` 中记录 `revision_realigned=true`。
+  - 任一内容代际字段不一致：判定 `E_STALE_CONFIG_GENERATION` / `E_SCHEDULE_GENERATION_MISMATCH`，结果写入 `schedule_quarantine` 与 `schedule_kiln_ledger`，**不得**返回给排程作为有效特征、**不得**调用 `timber_feat_log.record` 写入 `kiln_feature_archive` 正式日志。
+- 仅新签发的凭证对应一条正式归档记录；复用既有凭证时不重复写日志。
+
+### 5.2 凭证结构与确定性 ID
+- 凭证为 `TKF-CRED-<sha256(canonical(scope))[:24]>`，scope 含 `batch_id, kiln_id, input_fingerprint, feature_digest, contract_version, config_hash, schema_version, idempotency_key`，不含签发时间。
+- Token 形如 `base64url(canonical(claims)).base64url(HMAC_SHA256(key, payload_b64))`，算法标识 `HMAC-SHA256`；密钥来自 `TKF_SIGNING_KEY`，缺省时在数据库同目录生成 `0600` 的 `.tkf_signing_key`，再缺省使用内置开发密钥。验签使用 `hmac.compare_digest` 并复核凭证 ID 与 scope 绑定。
+
+### 5.3 重试幂等
+- 客户端携带 `Idempotency-Key`（或请求体 `idempotency_key`）时，服务端在批次表 `UNIQUE(idempotency_key)` 上命中已完成批次即重建交接报告并返回 `replayed=true`（HTTP 头 `X-TKF-Replayed: 1`），不重新计算、不新增凭证。
+- 无幂等键的同批重试由凭证表自然唯一键 `UNIQUE(batch_id, kiln_id, input_fingerprint, contract_version, config_hash)` 与 `INSERT OR IGNORE` + 回查保证：同一结果作用域只存在一张凭证，第二次决策为 `REUSED`。
+- 部分重试 `retry(batch_id, kiln_ids?)` 仅重算指定窑（默认所有尚无凭证的窑），其余窑凭证保持不变；交接报告始终由只追加的 `schedule_kiln_ledger` 按窑最新状态重建全批口径。
+
+### 5.4 混批一致性与内存界
+- 混算长短窑（不同 `zones` 数）、打乱树种/窑序、追加空槽或空窑时，逐窑输出（有效槽归一值、`valid_mask`、`pooled_mean/max`、tier 选择与桥接字段）与该窑单跑的最大绝对误差 `< 1e-9`（实现上 peer 池严格按窑构建、Welford 快照在批前冻结、池化仅统计 `valid_mask=1` 槽位）。
+- 千窑混合长短批（确定性形状：短窑 1–3 区、长窑 6–8 区，10 个 v3 字段）组帧峰值内存：旧嵌套元组双矩阵路径为基线，`array('d')` 紧凑列存与无矩阵流式摘要路径的 `tracemalloc` 峰值降幅均须 `≥ 30%`（参考实测：紧凑约 44%、流式约 58%），且紧凑/流式与旧路径有效槽位最大差为 `0.0`。

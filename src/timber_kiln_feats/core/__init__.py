@@ -13,6 +13,7 @@ from timber_kiln_feats.core.wood_wal_store import (
     atomic_write_json,
     compute_config_hash,
     load_kiln_configs,
+    utc_now_iso,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "atomic_write_json",
     "compute_config_hash",
     "load_kiln_configs",
+    "utc_now_iso",
 ]

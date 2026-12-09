@@ -12,6 +12,15 @@ from timber_kiln_feats.kiln_frame_pack.batch_frame_packer import (
     pack_kiln_batch,
     pack_single_kiln_frame,
 )
+from timber_kiln_feats.kiln_frame_pack.compact_packer import (
+    CompactKilnBatch,
+    CompactKilnFrame,
+    KilnFrameSummary,
+    compact_vs_legacy_max_diff,
+    pack_batch_compact,
+    pack_batch_summaries,
+    pack_single_kiln_compact,
+)
 from timber_kiln_feats.kiln_frame_pack.contracts import (
     KilnBatchFrame,
     KilnFrameSampleInput,
@@ -72,4 +81,66 @@ class KilnFramePackService:
     ) -> tuple[bool, float]:
         tol = self.batch_invariance_atol if atol is None else float(atol)
         diff = max_frame_difference(single, batched)
+        return diff <= tol, diff
+
+    # -- memory-efficient compact paths --------------------------------------
+    def pack_compact_single(
+        self,
+        sample: KilnFrameSampleInput,
+        feature_names: Sequence[str],
+        snapshot: WelfordFrozenSnapshot,
+        pad_to_width: int | None = None,
+    ) -> CompactKilnFrame:
+        width = pad_to_width if pad_to_width is not None else max(1, len(sample.zones))
+        return pack_single_kiln_compact(
+            sample=sample,
+            feature_names=feature_names,
+            snapshot=snapshot,
+            welford_service=self._welford,
+            pad_to_width=width,
+            pad_value=self.pad_value,
+        )
+
+    def pack_compact_batch(
+        self,
+        samples: Sequence[KilnFrameSampleInput],
+        feature_names: Sequence[str],
+        snapshot: WelfordFrozenSnapshot,
+        min_pad_width: int = 1,
+    ) -> CompactKilnBatch:
+        return pack_batch_compact(
+            samples=samples,
+            feature_names=feature_names,
+            snapshot=snapshot,
+            welford_service=self._welford,
+            min_pad_width=min_pad_width,
+            max_zones_cap=max(self.default_max_zones, 64),
+            pad_value=self.pad_value,
+        )
+
+    def pack_summaries(
+        self,
+        samples: Sequence[KilnFrameSampleInput],
+        feature_names: Sequence[str],
+        snapshot: WelfordFrozenSnapshot,
+        min_pad_width: int = 1,
+    ) -> tuple[KilnFrameSummary, ...]:
+        return pack_batch_summaries(
+            samples=samples,
+            feature_names=feature_names,
+            snapshot=snapshot,
+            welford_service=self._welford,
+            min_pad_width=min_pad_width,
+            max_zones_cap=max(self.default_max_zones, 64),
+            pad_value=self.pad_value,
+        )
+
+    def verify_compact_parity(
+        self,
+        compact: CompactKilnFrame,
+        legacy: PackedKilnFrame,
+        atol: float | None = None,
+    ) -> tuple[bool, float]:
+        tol = self.batch_invariance_atol if atol is None else float(atol)
+        diff = compact_vs_legacy_max_diff(compact, legacy)
         return diff <= tol, diff

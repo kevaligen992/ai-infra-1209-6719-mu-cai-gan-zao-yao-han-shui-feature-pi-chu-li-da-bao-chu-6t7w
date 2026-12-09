@@ -15,6 +15,9 @@
 | `kiln_frame_pack` | 含有效位置掩码的批不变排程特征帧打包 | `CLI assemble` / `POST /api/timber/features` | `src/timber_kiln_feats/kiln_frame_pack/` | `tests/test_kiln_frame_pack.py` |
 | `wood_feat_vault` | SQLite WAL 乐观锁契约升版/回滚与 `config_hash` 传播失效 | `CLI upgrade` / `POST /api/timber/schema/upgrade` | `src/timber_kiln_feats/wood_feat_vault/` | `tests/test_wood_feat_vault.py` |
 | `timber_feat_log` | 特征帧与断流兜底审计归档及原子 JSON 导出 | `CLI logs` / `GET /api/timber/logs` | `src/timber_kiln_feats/timber_feat_log/` | `tests/test_timber_feat_log.py` |
+| `schedule_issuance` | 排程批次代际栅栏、HMAC 凭证签发、重试幂等、隔离区与当班交接清单 | `CLI issue/retry/handover/verify` / `POST /api/timber/schedule/*` | `src/timber_kiln_feats/schedule_issuance/` | `tests/test_schedule_issuance.py`、`tests/test_schedule_cli_http.py` |
+| `kiln_frame_pack`（紧凑路径） | `array('d')` 列存与无矩阵流式摘要组帧，千窑峰值内存降 ≥30% 且与旧路径逐槽一致 | `CLI bench` / `qa_toolkit.benchmark_frame_memory` | `src/timber_kiln_feats/kiln_frame_pack/compact_packer.py` | `tests/test_kiln_frame_compact_memory.py` |
+| `qa_toolkit` | `bench` 内存基准、`fuzz` 打乱/空槽奇偶对抗、`fault-replay` 超时重试与升版回滚回放 | `CLI bench/fuzz/fault-replay` | `src/timber_kiln_feats/qa_toolkit.py` | `tests/test_schedule_cli_http.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -25,11 +28,16 @@
 | 探头断流或物理不可能读数（湿球高于干球） | 错误传感值或未校准高置信读数误导排程温度 | 三级降级链结合 Helmholtz 自由能 OOD 检验与温度缩放置信度校准 | `src/timber_kiln_feats/sensor_out_mux/probe_fallback_engine.py` | `tests/test_sensor_out_mux.py::TestSensorOutMux::test_ood_impossible_psychrometric_rejected` |
 | 混合区段数动态 Padding 拼批推理 | 补零槽位污染均值/池化结果致 `batch=1` 与大批量不一致 | 严格按样本 `valid_mask` 隔离池化并冻结推理期 Welford 统计量 | `src/timber_kiln_feats/kiln_frame_pack/batch_frame_packer.py` | `tests/test_kiln_frame_pack.py::TestKilnFramePack::test_batch_invariance_single_vs_dynamic` |
 | 并发提交陈旧契约版本号或改参复用旧缓存 | 旧版覆盖当前配置或升级后命中陈旧桥接特征 | SQLite `BEGIN IMMEDIATE` 校验 `expected_version` 并通过 `config_hash` 广播失效 | `src/timber_kiln_feats/wood_feat_vault/contract_registry.py` | `tests/test_wood_feat_vault.py::TestWoodFeatVault::test_stale_version_rejected_optimistically` |
+| 升版后并发回滚，作废参数算出的含水特征仍被排程使用或写入正式日志 | 错误代际特征污染当班排程与审计对账 | 结果绑定单调修订序+`config_hash`，签发前重读当前契约做栅栏；失配结果入 `schedule_quarantine`，不发凭证、不写 `kiln_feature_archive` | `src/timber_kiln_feats/schedule_issuance/issuance_service.py` | `tests/test_schedule_issuance.py::TestGenerationFenceAndHandover`、`CLI fault-replay` |
+| 同批超时重试导致重复排程凭证/重复日志 | 凭证膨胀、对账困难、一窑多券 | 幂等键回放 + 凭证自然唯一键与确定性 ID（`INSERT OR IGNORE` 回查），仅新凭证写一条正式日志 | `src/timber_kiln_feats/schedule_issuance/credential_signer.py`、`issuance_store.py` | `tests/test_schedule_issuance.py::TestIssuanceIdempotency` |
+| 千窑混批高峰期组帧内存冲高 | 进程 OOM、批处理超时 | 扁平 `array('d')` 列存与流式在线池化摘要，不落 Python 浮点矩阵；`bench` 量化 ≥30% 降幅 | `src/timber_kiln_feats/kiln_frame_pack/compact_packer.py` | `tests/test_kiln_frame_compact_memory.py::TestThousandKilnMemoryTarget` |
 
 ## 4. 核心一致性与工程不变式
 - **时间因果不变式**：任意排程时间点 `schedule_ts` 之后发生的开裂标签或传感器采样被增删改时，排程特征帧输出保持逐位不变。
 - **批不变性与配置传播一致性**：单样本（`batch=1`）与多窑区动态 Padding 拼批的有效槽位特征绝对差严格 `< 1e-9`；当 `wood_feat_vault` 变更 `contract_version` 或树种参数生成新的 `config_hash` 时，`wood_ver_bridge`、`sensor_out_mux` 与 `timber_feat_log` 缓存同步失效。
 - **持久化与降级安全**：核心存储采用 SQLite WAL + 原子文件替换（`NamedTemporaryFile` + `os.replace`）；当导出路径不可写时返回结构化降级标记而不静默丢弃结果。
+- **签发栅栏与重试幂等不变式**：只有 `(config_hash, schema_version)` 与当前契约一致的逐窑结果能获得 `TKF-CRED-*` 凭证并写入正式日志；同一 `(batch_id, kiln_id, input_fingerprint, contract_version, config_hash)` 作用域在任意次重试下只对应一张凭证；交接报告可由只追加流水完整重建，部分重试不改变已签发窑的凭证。
+- **混批逐窑等价与内存目标**：树种排列、空槽/空窑与长短窑混合不改变任何逐窑结果（对单跑最大绝对差 `< 1e-9`）；千窑混批组帧紧凑/流式路径峰值内存相对旧嵌套路径下降 ≥ 30%。
 
 ## 5. 当前范围与运行边界
 - 全工程仅依赖 Python 3.11 标准库，无需外部数据库、消息队列或网络权重下载，原生适配 M 系列 Mac (`linux/arm64`) 与离线容器。

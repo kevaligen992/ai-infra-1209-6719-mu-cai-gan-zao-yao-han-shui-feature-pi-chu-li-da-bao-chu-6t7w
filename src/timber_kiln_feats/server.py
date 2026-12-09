@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from timber_kiln_feats.cli import TimberKilnEngine
 from timber_kiln_feats.core import InvalidKilnInputError, KilnDomainError
+from timber_kiln_feats.schedule_issuance import report_to_dict
 
 ROUTES_CATALOG = [
     {"method": "GET", "path": "/healthz", "description": "Service health and active contract hash"},
@@ -20,6 +21,10 @@ ROUTES_CATALOG = [
     {"method": "POST", "path": "/api/timber/schema/upgrade", "description": "Optimistic-locked schema upgrade and cache invalidation"},
     {"method": "POST", "path": "/api/timber/schema/rollback", "description": "Optimistic-locked schema rollback and cache invalidation"},
     {"method": "GET", "path": "/api/timber/logs", "description": "Query config-hash-bound feature audit archive"},
+    {"method": "POST", "path": "/api/timber/schedule/issue", "description": "Fence batch results by contract generation and sign scheduling credentials (idempotent)"},
+    {"method": "POST", "path": "/api/timber/schedule/retry", "description": "Partial retry of unsigned/stale kilns in a handover batch"},
+    {"method": "GET", "path": "/api/timber/schedule/report", "description": "Reconstruct per-kiln signing decisions and retained credentials"},
+    {"method": "POST", "path": "/api/timber/schedule/verify", "description": "Verify a signed scheduling credential token"},
 ]
 
 
@@ -120,6 +125,16 @@ class TimberKilnRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if path == "/api/timber/schedule/report":
+                qs = parse_qs(parsed.query)
+                batch_id = qs.get("batch_id", [""])[0].strip()
+                if not batch_id:
+                    raise InvalidKilnInputError(
+                        "batch_id query parameter is required", error_code="E_MISSING_BATCH_ID"
+                    )
+                report = self.server.engine.issuance.build_handover_report(batch_id)
+                self._send_json(200, {"ok": True, "report": report_to_dict(report)})
+                return
             self._send_json(404, {"ok": False, "error_code": "E_ROUTE_NOT_FOUND", "message": f"Unknown route: {path}"})
         except KilnDomainError as exc:
             self._send_json(exc.http_status, {"ok": False, **exc.to_dict()})
@@ -165,6 +180,47 @@ class TimberKilnRequestHandler(BaseHTTPRequestHandler):
                     extra_overrides=payload.get("extra_overrides"),
                 )
                 self._send_json(200, {"ok": True, "mutation": asdict(outcome)})
+                return
+            if path == "/api/timber/schedule/issue":
+                idem_header = self.headers.get("Idempotency-Key", "") or ""
+                report = self.server.engine.issue_schedule_batch(
+                    payload,
+                    batch_id=str(payload.get("batch_id") or payload.get("schedule_batch_id") or "").strip() or None,
+                    idempotency_key=str(payload.get("idempotency_key") or idem_header or "").strip() or None,
+                    shift_id=str(payload.get("shift_id") or "").strip() or None,
+                    operator=str(payload.get("operator", "http_schedule_operator")),
+                )
+                status_code = 200 if not report.replayed else 200
+                self.send_response(status_code)
+                body = json.dumps({"ok": True, "replayed": report.replayed, "report": report_to_dict(report)},
+                                  ensure_ascii=False, indent=2).encode("utf-8")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                if report.replayed:
+                    self.send_header("X-TKF-Replayed", "1")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/timber/schedule/retry":
+                batch_id = str(payload.get("batch_id", "")).strip()
+                if not batch_id:
+                    raise InvalidKilnInputError("batch_id is required", error_code="E_MISSING_BATCH_ID")
+                kiln_ids = payload.get("kiln_ids") or payload.get("kiln_id") or None
+                if isinstance(kiln_ids, str):
+                    kiln_ids = [kiln_ids]
+                report = self.server.engine.retry_schedule_batch(
+                    batch_id,
+                    kiln_ids=list(kiln_ids) if isinstance(kiln_ids, list) else None,
+                    operator=str(payload.get("operator", "http_shift_handover")),
+                )
+                self._send_json(200, {"ok": True, "report": report_to_dict(report)})
+                return
+            if path == "/api/timber/schedule/verify":
+                token = str(payload.get("token", "")).strip()
+                if not token:
+                    raise InvalidKilnInputError("token is required", error_code="E_EMPTY_CREDENTIAL_TOKEN")
+                claims = self.server.engine.issuance.verify_token(token)
+                self._send_json(200, {"ok": True, "valid": True, "claims": claims})
                 return
             self._send_json(404, {"ok": False, "error_code": "E_ROUTE_NOT_FOUND", "message": f"Unknown route: {path}"})
         except KilnDomainError as exc:
